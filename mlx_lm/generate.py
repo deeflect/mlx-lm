@@ -38,6 +38,7 @@ from .models.cache import (
     trim_prompt_cache,
 )
 from .processors import load_processor
+from .sam import SuffixDrafter
 from .sample_utils import LogitsProcessor, Sampler, greedy_sampler, make_sampler
 from .tokenizer_utils import TokenizerWrapper
 from .utils import (
@@ -231,6 +232,11 @@ def setup_arg_parser():
         type=str,
         help="A model to be used for speculative decoding.",
         default=None,
+    )
+    parser.add_argument(
+        "--sam-draft",
+        action="store_true",
+        help="Use suffix-automaton (SAM) speculative decoding without a draft model.",
     )
     parser.add_argument(
         "--num-draft-tokens",
@@ -496,7 +502,7 @@ def generate_step(
 def speculative_generate_step(
     prompt: mx.array,
     model: nn.Module,
-    draft_model: nn.Module,
+    draft_model: Union[nn.Module, SuffixDrafter],
     stream: mx.Stream | mx.ThreadLocalStream = generation_stream,
     *,
     num_draft_tokens: int = 2,
@@ -515,7 +521,8 @@ def speculative_generate_step(
     Args:
         prompt (mx.array): The input prompt.
         model (nn.Module): The model to use for generation.
-        draft_model (nn.Module): The draft model for speculative decoding.
+        draft_model (Union[nn.Module, SuffixDrafter]): The draft model or
+          :class:`~mlx_lm.sam.SuffixDrafter` for speculative decoding.
         num_draft_tokens (int, optional): The number of draft tokens for
           speculative decoding. Default: ``2``.
         max_tokens (int): The maximum number of tokens. Use``-1`` for an infinite
@@ -541,11 +548,15 @@ def speculative_generate_step(
 
     y = prompt.astype(mx.uint32)
     prev_tokens = y[:-1] if logits_processors else None
+    is_token_drafter = isinstance(draft_model, SuffixDrafter)
 
     # Create the KV cache for generation
     if prompt_cache is None:
         model_cache = make_prompt_cache(model)
-        draft_cache = make_prompt_cache(draft_model)
+        draft_cache = None if is_token_drafter else make_prompt_cache(draft_model)
+    elif is_token_drafter:
+        model_cache = prompt_cache
+        draft_cache = None
     else:
         model_cache = prompt_cache[: len(model.layers)]
         draft_cache = prompt_cache[len(model.layers) :]
@@ -607,7 +618,8 @@ def speculative_generate_step(
 
     def _rewind_cache(num_draft, num_accept):
         trim_prompt_cache(model_cache, num_draft - num_accept)
-        trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
+        if draft_cache is not None:
+            trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
 
     def _draft_generate(y, num_draft):
         if num_draft == 0:
@@ -620,7 +632,11 @@ def speculative_generate_step(
         return mx.concatenate(ys)
 
     with mx.stream(stream):
-        draft_y = _prefill(draft_model, draft_cache, y)
+        if is_token_drafter:
+            draft_model.extend(y.tolist())
+            draft_y = None
+        else:
+            draft_y = _prefill(draft_model, draft_cache, y)
         y = _prefill(model, model_cache, y)
 
         ntoks = 0
@@ -629,16 +645,29 @@ def speculative_generate_step(
         n = 0
         try:
             while True:
-                num_draft = min(max_tokens - ntoks, num_draft_tokens)
-                draft_tokens = _draft_generate(draft_y, num_draft)
-                if prev_tokens is not None:
-                    prev_tokens = prev_tokens[
-                        : prev_tokens.size - y.size - num_draft + 1
-                    ]
-                y = mx.concatenate([y, draft_tokens])
-                tokens, logprobs = _step(model, model_cache, y, num_draft + 1)
-                mx.eval(tokens, draft_tokens)
-                draft_tokens = draft_tokens.tolist()
+                num_draft = (
+                    num_draft_tokens
+                    if max_tokens < 0
+                    else min(max_tokens - ntoks, num_draft_tokens)
+                )
+                if is_token_drafter:
+                    draft_list = draft_model.draft(num_draft)
+                    num_draft = len(draft_list)
+                    draft_tokens = mx.array(draft_list, mx.uint32)
+                else:
+                    draft_tokens = _draft_generate(draft_y, num_draft)
+                    if prev_tokens is not None:
+                        prev_tokens = prev_tokens[
+                            : prev_tokens.size - y.size - num_draft + 1
+                        ]
+                y_in = mx.concatenate([y, draft_tokens]) if num_draft > 0 else y
+                tokens, logprobs = _step(model, model_cache, y_in, num_draft + 1)
+                if is_token_drafter:
+                    mx.eval(tokens)
+                    draft_tokens = draft_list
+                else:
+                    mx.eval(tokens, draft_tokens)
+                    draft_tokens = draft_tokens.tolist()
                 tokens = tokens.tolist()
                 n = 0
                 while n < num_draft:
@@ -650,27 +679,42 @@ def speculative_generate_step(
                     yield tn, lpn, True
                     if ntoks == max_tokens:
                         break
-                if ntoks < max_tokens:
+                emitted_target = False
+                if max_tokens < 0 or ntoks < max_tokens:
                     ntoks += 1
+                    emitted_target = True
                     yield tokens[n], logprobs[n], False
 
-                if ntoks == max_tokens:
+                if is_token_drafter:
+                    if n > 0:
+                        draft_model.extend(draft_tokens[:n])
+                    if emitted_target:
+                        draft_model.extend((tokens[n],))
+
+                if max_tokens >= 0 and ntoks == max_tokens:
                     break
 
                 y = mx.array([tokens[n]], mx.uint32)
-                draft_y = y
+                if not is_token_drafter:
+                    draft_y = y
 
-                # If we accepted all the draft tokens, include the last
-                # draft token in the next draft step since it hasn't been
-                # processed yet by the draft model
-                if n == num_draft:
-                    draft_y = mx.concatenate(
-                        [mx.array(draft_tokens[-1:], mx.uint32), draft_y]
-                    )
+                    # If we accepted all the draft tokens, include the last
+                    # draft token in the next draft step since it hasn't been
+                    # processed yet by the draft model
+                    if n == num_draft:
+                        draft_y = mx.concatenate(
+                            [mx.array(draft_tokens[-1:], mx.uint32), draft_y]
+                        )
 
                 if prev_tokens is not None and num_draft > 0:
-                    prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
+                    if is_token_drafter:
+                        if num_draft > n:
+                            prev_tokens = prev_tokens[: -(num_draft - n)]
+                    else:
+                        prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
                 _rewind_cache(num_draft, n)
+                num_draft = 0
+                n = 0
         finally:
             _rewind_cache(num_draft, n)
 
@@ -680,7 +724,7 @@ def stream_generate(
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
     prompt: Union[str, mx.array, List[int]],
     max_tokens: int = 256,
-    draft_model: Optional[nn.Module] = None,
+    draft_model: Optional[Union[nn.Module, SuffixDrafter]] = None,
     stream: mx.Stream | mx.ThreadLocalStream = generation_stream,
     **kwargs,
 ) -> Generator[GenerationResponse, None, None]:
@@ -694,8 +738,9 @@ def stream_generate(
           integer tokens.
         max_tokens (int): The maximum number of tokens to generate.
           Default: ``256``.
-        draft_model (Optional[nn.Module]): An optional draft model. If provided
-          then speculative decoding is used. The draft model must use the same
+        draft_model (Optional[Union[nn.Module, SuffixDrafter]]): An optional
+          draft model or :class:`~mlx_lm.sam.SuffixDrafter`. If provided then
+          speculative decoding is used. A neural draft model must use the same
           tokenizer as the main model. Default: ``None``.
         kwargs: The remaining options get passed to :func:`generate_step`.
           See :func:`generate_step` for more details.
@@ -2108,6 +2153,9 @@ def main():
     parser = setup_arg_parser()
     args = parser.parse_args()
 
+    if args.draft_model is not None and args.sam_draft:
+        raise ValueError("Cannot specify both --draft-model and --sam-draft.")
+
     if args.seed is not None:
         mx.random.seed(args.seed)
 
@@ -2217,6 +2265,8 @@ def main():
         draft_model, draft_tokenizer = load(args.draft_model)
         if draft_tokenizer.vocab_size != tokenizer.vocab_size:
             raise ValueError("Draft model tokenizer does not match model tokenizer.")
+    elif args.sam_draft:
+        draft_model = SuffixDrafter()
     else:
         draft_model = None
     sampler = make_sampler(

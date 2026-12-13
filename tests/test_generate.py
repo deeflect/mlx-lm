@@ -6,7 +6,6 @@ import unittest
 from typing import List
 
 import mlx.core as mx
-
 from mlx_lm.generate import (
     BatchGenerator,
     GenerationResponse,
@@ -18,6 +17,7 @@ from mlx_lm.generate import (
     stream_generate,
 )
 from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.sam import SuffixDrafter
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.utils import load
 
@@ -157,12 +157,52 @@ class TestGenerate(unittest.TestCase):
         prompt = mx.array(self.tokenizer.encode("Write a story about Einstein"))
         kwargs = {"max_tokens": 16, "logits_processors": [processor]}
         expected = [t for t, _ in generate_step(prompt, model, **kwargs)]
-        for draft in [model, RejectedDraft()]:
+        for draft in [model, RejectedDraft(), SuffixDrafter(min_match_len=1)]:
             for num_draft_tokens in [0, 2]:
+                if isinstance(draft, SuffixDrafter):
+                    draft.reset()
                 gen = speculative_generate_step(
                     prompt, model, draft, num_draft_tokens=num_draft_tokens, **kwargs
                 )
                 self.assertEqual([t for t, _, _ in gen], expected)
+
+    def test_stream_generate_sam_speculative(self):
+        sampler = make_sampler(temp=0.0)
+        prompt = self.tokenizer.apply_chat_template(
+            [
+                {
+                    "role": "user",
+                    "content": (
+                        "Repeat this exact line verbatim: "
+                        "alpha beta gamma delta epsilon zeta eta theta"
+                    ),
+                }
+            ],
+            add_generation_prompt=True,
+        )
+        expected = [
+            r.token
+            for r in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt,
+                max_tokens=20,
+                sampler=sampler,
+            )
+        ]
+        results = list(
+            stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt,
+                max_tokens=20,
+                draft_model=SuffixDrafter(),
+                num_draft_tokens=4,
+                sampler=sampler,
+            )
+        )
+        self.assertEqual([r.token for r in results], expected)
+        self.assertTrue(any(r.from_draft for r in results))
 
     def test_stream_generate_input_embeddings(self):
         sampler = make_sampler(temp=0.0)  # determinate sampler
